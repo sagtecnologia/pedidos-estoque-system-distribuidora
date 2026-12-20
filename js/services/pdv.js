@@ -15,24 +15,39 @@ class PDVSystem {
     /**
      * Inicializa o PDV
      */
-    static async init() {
+    static init() {
+        // Trava: impede inicializacoes concorrentes/duplicadas, que zeravam o carrinho
+        // em memoria e permitiam sobrescrever o rascunho salvo.
+        if (!this.initPromise) {
+            this.initPromise = this.executarInit().catch((error) => {
+                this.initPromise = null;
+                throw error;
+            });
+        }
+        return this.initPromise;
+    }
+
+    static async executarInit() {
         try {
             console.log('🚀 Inicializando PDV...');
-            
+
             this.caixaAtual = null;
             this.movimentacaoAtual = null;
             this.vendaAtual = null;
             this.operadorAtualId = null;
             this.itensCarrinho = [];
-            
+            // Enquanto false, o rascunho salvo nao pode ser sobrescrito nem apagado
+            // por salvarRascunhoVenda (ex.: atualizarCarrinho com carrinho vazio).
+            this.rascunhoPronto = false;
+
             // Setup de eventos primeiro
             this.setupEventos();
-            
+
             // Verificar se existe caixa aberto
             await this.verificarCaixaAberta();
 
             this.restaurarRascunhoVenda();
-            
+
             // Atualizar interface depois
             this.atualizarUI();
 
@@ -66,7 +81,10 @@ class PDVSystem {
                 this.operadorAtualId = null;
                 this.movimentacaoAtual = null;
                 this.caixaAtual = null;
-                this.limparRascunhoVenda();
+                // Nao apagar o rascunho aqui: getUser() pode voltar sem usuario por falha
+                // transitoria (rede/renovacao de token). O rascunho segue protegido
+                // (rascunhoPronto = false) e e descartado na restauracao se for de outro
+                // operador/sessao, ou expira pelo TTL.
                 this.atualizarStatusCaixa(false);
                 return;
             }
@@ -222,6 +240,11 @@ class PDVSystem {
             return false;
         }
 
+        // Rascunho existente ainda nao foi restaurado/avaliado: nao tocar nele.
+        if (!this.rascunhoPronto) {
+            return false;
+        }
+
         if (!this.itensCarrinho || this.itensCarrinho.length === 0) {
             this.limparRascunhoVenda();
             return true;
@@ -287,25 +310,33 @@ class PDVSystem {
     static restaurarRascunhoVenda() {
         const payload = this.lerRascunhoVenda();
         if (!payload) {
+            // Nao ha rascunho valido: liberado para salvar normalmente.
+            this.rascunhoPronto = true;
             return false;
         }
 
         if (!this.operadorAtualId || !this.movimentacaoAtual?.id) {
+            // Caixa/operador nao confirmados (ex.: falha de rede). Mantem o rascunho
+            // intacto e bloqueado para nao ser apagado por um carrinho vazio.
             return false;
         }
 
         if (payload.operador_id !== this.operadorAtualId || payload.caixa_sessao_id !== this.movimentacaoAtual.id) {
             this.limparRascunhoVenda();
+            this.rascunhoPronto = true;
             return false;
         }
 
         if (this.itensCarrinho && this.itensCarrinho.length > 0) {
+            this.rascunhoPronto = true;
             return false;
         }
 
         this.itensCarrinho = payload.itens
             .map((item, index) => this.sanitizarItemRascunho(item, index))
             .filter(item => item.produto_id);
+
+        this.rascunhoPronto = true;
 
         if (this.itensCarrinho.length === 0) {
             this.limparRascunhoVenda();
@@ -632,7 +663,12 @@ class PDVSystem {
             console.log('✅ Caixa inserido com sucesso:', data);
 
             this.movimentacaoAtual = data;
-            
+            this.operadorAtualId = this.operadorAtualId || usuario.id;
+            // Nova sessao de caixa: rascunho anterior (de outra sessao) e descartado
+            // e o salvamento automatico passa a valer.
+            this.restaurarRascunhoVenda();
+            this.rascunhoPronto = true;
+
             // Buscar dados do caixa
             const { data: caixaDados, error: erroCaixa } = await supabase
                 .from('caixas')
@@ -2789,5 +2825,5 @@ class PDVSystem {
     }
 }
 
-// Inicializar quando documento carrega
-document.addEventListener('DOMContentLoaded', () => PDVSystem.init());
+// Inicializacao feita por pages/pdv.html (apos checkAuth/RBAC/sidebar).
+// Nao inicializar aqui tambem: a dupla inicializacao causava perda do rascunho.
